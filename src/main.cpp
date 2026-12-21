@@ -66,11 +66,15 @@ int run(const Options& options) {
     if (!status) {
         lock.emplace();
         log.emplace(g.audit_log);
+        // A disconnected stdout reader must not interrupt the audit trail.
+        std::signal(SIGPIPE, SIG_IGN);
     }
     const auto audit = [&](const std::string& event, const Fields& fields) {
         const auto line = json_event(event, fields);
         if (log) log->append(line);
-        if (!daemon) std::cout << line;
+        if (event == "deleted" || event == "would_delete" || event == "skipped")
+            std::cout << line << std::flush;
+        else if (!daemon) std::cout << line;
         else if (event == "error") spdlog::error("{}", line);
         else if (event == "warning") spdlog::warn("{}", line);
         else if (event == "cycle_result") spdlog::info("{}", line);

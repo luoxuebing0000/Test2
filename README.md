@@ -129,7 +129,15 @@ ExecStart=/usr/local/bin/disk-cleaner --daemon --execute --config /etc/disk-clea
 - 扫描使用目录描述符。删除前重新验证根和父目录、挂载点、文件类型、设备、inode、大小、mtime 与 ctime，异常时跳过。通过 `/proc/<pid>/fd` 尽力识别正在使用的文件；权限、PID 命名空间和并发打开可能导致遗漏。Linux 按名称执行 `unlinkat`，最终检查与删除之间仍有竞态。请将管理根、上级目录和挂载拓扑置于可信控制下，避免同时重命名、替换路径；为活跃日志设置明确保护规则。
 - 模拟和真实清理均通过 `flock` 锁定 `/run/lock/disk-cleaner.lock`。锁文件应由 root 或运行账号持有；建议手动运行与服务使用同一账号。切换账号时先停掉所有实例，再由管理员检查已有锁的类型、所有者和权限。不要删除在用锁。
 - YAML 配置文件必须放在已启用的管理目录之外，且不能与审计日志或其 `.1` 备份指向同一文件。即使使用相对路径或硬链接，加载配置时也会检查这些日志冲突。
-- 审计文件及其 `.1` 备份必须位于管理目录之外的可信位置，为运行账号所有、无符号链接或额外硬链接。模拟与真实清理均写 JSONL，每条一行，约 10 MiB 轮转并保留一份备份。日志无法打开时无法开始清理；配置加载失败见标准错误。周期输出级别由 `global.log_level` 设置。
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:00d98311baedf4bc00ad6f55d5a5bc70b1e49188ee33f796e7192027010259d0 -->
+
+- 审计文件及其 `.1` 备份必须位于管理目录之外的可信位置，为运行账号所有、无符号链接或额外硬链接。模拟与真实清理均写 JSONL，每条一行，约 10 MiB 轮转并保留一份备份。日志无法打开时无法开始清理；配置加载失败见标准错误。
+
+`--once` 和 `--daemon` 都会先写入审计日志，再立即向终端输出同一条 JSON 记录。每条包含文件绝对路径 `path`、大小 `bytes` 和清理规则 `rule`。`deleted` 表示已成功删除，`would_delete` 仅为模拟，`skipped` 表示跳过并附带 `reason`。这些逐文件结果即使在 `global.log_level: off` 时也会输出；周期汇总及诊断仍受该级别控制。通过 systemd 运行时，使用 `journalctl -u disk-cleaner -f -o cat` 查看。
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 
