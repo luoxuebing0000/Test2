@@ -1,0 +1,98 @@
+global:
+  check_interval_seconds: 60
+  log_level: info
+  audit_log: /var/log/disk-cleaner/audit.jsonl
+  dry_run: true  # Real cleanup requires false AND --execute.
+
+disk:
+  start_cleanup_percent: 20
+  target_free_percent: 35
+
+emergency:
+  allow_delete_unexpired: false
+  critical_free_percent: 5
+
+dynamic_capacity:
+  enabled: true
+  levels:
+    - {free_percent_min: 50, factor: 1.0}
+    - {free_percent_min: 30, factor: 0.8}
+    - {free_percent_min: 15, factor: 0.5}
+    - {free_percent_min: 0, factor: 0.2}
+
+retention:
+  enabled: true
+  max_age_days: 7
+  match_mode: OR
+  timezone: local
+  filename_time:
+    enabled: true
+    regex: '\.(INFO|ERROR)\.(\d{8})-(\d{6})\.\d+$'
+    date_group: 2
+    time_group: 3
+    format: "%Y%m%d-%H%M%S"
+  mtime:
+    enabled: true
+
+cleaner:
+  max_files_per_cycle: 10000
+  max_delete_bytes_per_cycle: 0
+  remove_empty_directories: true
+  follow_symlinks: false
+  cross_filesystem: false
+
+directories:
+  - path: /data/log/control
+    enabled: true
+    priority: 1
+    recursive: true
+    max_size_gb: 20
+    target_size_gb: 15
+    protected:
+      files: [control.INFO, control.ERROR]
+      patterns: ["*.lock", "*.pid"]
+      directories: []
+
+  - path: /home/nvidia/.infore/logs
+    enabled: true
+    priority: 2
+    recursive: true
+    max_size_gb: 10
+    target_size_gb: 7
+    protected:
+      files: []
+      patterns: ["*.lock"]
+      directories: []
+
+  - path: /home/nvidia/corefiles
+    enabled: true
+    priority: 3
+    recursive: true
+    max_size_gb: 10
+    target_size_gb: 7
+    protected:
+      files: []
+      patterns: []
+      directories: []
+
+  - path: /home/nvidia/.ros/log
+    enabled: true
+    priority: 4
+    recursive: true
+    max_size_gb: 5
+    target_size_gb: 3
+    protected:
+      files: []
+      patterns: []
+      directories: []
+
+  - path: /home/nvidia/catkin_ws/log
+    enabled: true
+    priority: 5
+    recursive: true
+    max_size_gb: 5
+    target_size_gb: 3
+    protected:
+      files: []
+      patterns: []
+      directories: []

@@ -1,0 +1,380 @@
+#include "disk_cleaner/filesystem.hpp"
+
+#include <dirent.h>
+#include <fcntl.h>
+#include <fnmatch.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <stdexcept>
+#include <system_error>
+#include <utility>
+
+namespace disk_cleaner {
+namespace {
+
+[[noreturn]] void fail(const std::string& operation) {
+    throw std::system_error(errno, std::generic_category(), operation);
+}
+
+struct Fd {
+    int value;
+    explicit Fd(int fd) : value(fd) {}
+    Fd(const Fd&) = delete;
+    Fd(Fd&& from) noexcept : value(std::exchange(from.value, -1)) {}
+    Fd& operator=(Fd other) noexcept {
+        std::swap(value, other.value);
+        return *this;
+    }
+    int release() { return std::exchange(value, -1); }
+    ~Fd() {
+        if (value >= 0) ::close(value);
+    }
+};
+
+struct CloseDir {
+    void operator()(DIR* stream) const { ::closedir(stream); }
+};
+using Stream = std::unique_ptr<DIR, CloseDir>;
+
+Stream entries(int fd) {
+    Fd readable(::openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+    if (readable.value < 0) fail("open directory");
+    Stream stream(::fdopendir(readable.value));
+    if (!stream) fail("fdopendir");
+    readable.release();
+    return stream;
+}
+
+const char* next(DIR* stream) {
+    for (;;) {
+        errno = 0;
+        const auto* entry = ::readdir(stream);
+        if (!entry) {
+            if (errno) fail("readdir");
+            return nullptr;
+        }
+        if (std::strcmp(entry->d_name, ".") && std::strcmp(entry->d_name, ".."))
+            return entry->d_name;
+    }
+}
+
+Fd open_dir(int parent, const std::string& name) {
+    Fd dir(::openat(parent, name.c_str(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (dir.value < 0) fail("open directory " + name);
+    return dir;
+}
+
+struct stat info(int fd) {
+    struct stat st {};
+    if (::fstat(fd, &st) < 0) fail("fstat");
+    return st;
+}
+
+bool same_object(const struct stat& a, const struct stat& b) {
+    return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
+// st_dev alone cannot distinguish a bind mount of another tree on the same disk.
+// fdinfo also works on Jetson kernels predating STATX_MNT_ID.
+std::uint64_t mount_id(int fd) {
+    std::ifstream input("/proc/self/fdinfo/" + std::to_string(fd));
+    std::string key;
+    std::uint64_t id;
+    while (input >> key) {
+        if (key == "mnt_id:" && input >> id) return id;
+        input.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+    }
+    throw std::runtime_error("cannot verify mount ID via /proc/self/fdinfo");
+}
+
+struct Directory {
+    Fd fd;
+    struct stat st;
+    std::uint64_t mount;
+
+    explicit Directory(Fd handle)
+        : fd(std::move(handle)), st(info(fd.value)), mount(mount_id(fd.value)) {}
+
+    bool allows(const Directory& child, bool cross) const {
+        // Do not enter same-device bind mounts, even with cross-device scans.
+        return child.mount == mount || (cross && child.st.st_dev != st.st_dev);
+    }
+};
+
+bool protected_entry(const Protection& rules, const std::string& relative, bool directory) {
+    const auto name = relative.substr(relative.rfind('/') + 1);
+    const auto& exact = directory ? rules.directories : rules.files;
+    for (const auto& value : exact) {
+        if (name == value || relative == value) return true;
+    }
+    for (const auto& pattern : rules.patterns) {
+        const auto& subject = pattern.find('/') == std::string::npos ? name : relative;
+        if (::fnmatch(pattern.c_str(), subject.c_str(), FNM_PATHNAME) != FNM_NOMATCH) return true;
+    }
+    return false;
+}
+
+std::uint64_t bytes(std::uint64_t count, std::uint64_t unit) {
+    if (!unit || count > std::numeric_limits<std::uint64_t>::max() / unit)
+        throw std::overflow_error("invalid block count or size");
+    return count * unit;
+}
+
+Space read_space(int fd) {
+    struct statvfs v {};
+    if (::fstatvfs(fd, &v) < 0) fail("fstatvfs");
+    if (!v.f_blocks || v.f_blocks < v.f_bfree || v.f_bfree < v.f_bavail)
+        throw std::runtime_error("inconsistent filesystem statistics");
+    return {bytes(v.f_blocks, v.f_frsize), bytes(v.f_blocks - v.f_bfree, v.f_frsize),
+            bytes(v.f_bfree, v.f_frsize), bytes(v.f_bavail, v.f_frsize)};
+}
+
+// Best effort: descriptors in other PID namespaces or hidden by permissions are invisible.
+// Only procfs descriptor references are dereferenced here, never managed pathnames.
+bool in_use(const File& file) {
+    Stream proc(::opendir("/proc"));
+    if (!proc) fail("open /proc");
+    while (const auto* pid = next(proc.get())) {
+        if (pid[0] < '0' || pid[0] > '9') continue;
+        Stream fds(::opendir((std::string("/proc/") + pid + "/fd").c_str()));
+        if (!fds) {
+            if (errno == EACCES || errno == EPERM || errno == ENOENT || errno == ESRCH) continue;
+            fail("open process descriptor list");
+        }
+        while (const auto* entry = next(fds.get())) {
+            struct stat st {};
+            if (::fstatat(::dirfd(fds.get()), entry, &st, 0) == 0 &&
+                st.st_dev == file.device && st.st_ino == file.inode) return true;
+        }
+    }
+    return false;
+}
+
+void verify_file(const File& file, const Directory& parent, const std::string& name) {
+    struct stat st {};
+    if (::fstatat(parent.fd.value, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) < 0)
+        fail("verify file");
+    if (!S_ISREG(st.st_mode) || st.st_dev != file.device || st.st_ino != file.inode ||
+        st.st_size < 0 || static_cast<std::uint64_t>(st.st_size) != file.size ||
+        st.st_mtim.tv_sec != file.mtime || st.st_mtim.tv_nsec != file.mtime_ns ||
+        st.st_ctim.tv_sec != file.ctime.tv_sec || st.st_ctim.tv_nsec != file.ctime.tv_nsec)
+        throw std::runtime_error("file changed since scan");
+}
+
+}  // namespace
+
+int open_directory_fd(const std::string& absolute_path) {
+    const std::filesystem::path path(absolute_path);
+    if (!path.is_absolute() || absolute_path.find('\0') != std::string::npos)
+        throw std::invalid_argument("expected absolute directory path");
+    Fd fd = open_dir(AT_FDCWD, "/");
+    for (const auto& part : path.relative_path()) {
+        if (part == "." || part == "..") throw std::invalid_argument("unsafe directory component");
+        if (!part.empty()) fd = open_dir(fd.value, part.native());
+    }
+    return fd.release();
+}
+
+double Space::percent() const {
+    if (!total) throw std::runtime_error("empty filesystem");
+    return 100.0 * static_cast<double>(available) / static_cast<double>(total);
+}
+
+struct Root::State {
+    DirectoryConfig config;
+    bool cross;
+    Directory root;
+
+    State(const DirectoryConfig& directory, bool cross_filesystem)
+        : config(directory), cross(cross_filesystem), root(Fd(open_directory_fd(config.path))) {
+        if (!config.enabled || config.path.find_first_not_of('/') == std::string::npos)
+            throw std::invalid_argument("disabled or unsafe management root");
+    }
+
+    Directory checked_root() const {
+        Directory current(Fd(open_directory_fd(config.path)));
+        if (!same_object(root.st, current.st) || current.mount != root.mount)
+            throw std::runtime_error("management root changed");
+        return current;
+    }
+
+    Directory parent_of(const std::string& relative, bool directory) const {
+        if (relative.empty() || relative.find('\0') != std::string::npos)
+            throw std::invalid_argument("invalid relative path");
+        Directory parent = checked_root();
+        std::size_t pos = 0;
+        for (;;) {
+            auto end = relative.find('/', pos);
+            auto part = relative.substr(pos, end - pos);
+            if (part.empty() || part == "." || part == "..")
+                throw std::invalid_argument("unsafe relative component");
+            if (protected_entry(config.protected_paths, relative.substr(0, end),
+                                directory || end != std::string::npos))
+                throw std::runtime_error("protected path");
+            if (end == std::string::npos) return parent;
+            if (!config.recursive) throw std::runtime_error("recursion disabled");
+            Directory child(open_dir(parent.fd.value, part));
+            if (!parent.allows(child, cross)) throw std::runtime_error("unexpected mount");
+            parent = std::move(child);
+            pos = end + 1;
+        }
+    }
+
+    Directory file_parent(const File& file) const {
+        Directory parent = parent_of(file.relative, false);
+        if (parent.st.st_dev != file.device || parent.st.st_ino != file.parent_inode ||
+            parent.mount != file.mount_id)
+            throw std::runtime_error("file parent changed since scan");
+        return parent;
+    }
+
+    std::string remove_empty(const std::string& relative, const Directory& original,
+                             const Directory& expected_parent, bool execute) const {
+        try {
+            auto parent = parent_of(relative, true);
+            if (!same_object(parent.st, expected_parent.st) || parent.mount != expected_parent.mount ||
+                original.mount != parent.mount)
+                throw std::runtime_error("directory moved or mounted");
+            auto name = relative.substr(relative.rfind('/') + 1);
+            struct stat st {};
+            if (::fstatat(parent.fd.value, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) < 0)
+                fail("verify directory");
+            if (!S_ISDIR(st.st_mode) || !same_object(st, original.st))
+                throw std::runtime_error("directory changed");
+            if (execute && ::unlinkat(parent.fd.value, name.c_str(), AT_REMOVEDIR) < 0)
+                fail("remove empty directory");
+            return {};
+        } catch (const std::exception& e) {
+            return e.what();
+        }
+    }
+
+    struct Walk {
+        const State& state;
+        Candidate candidate;
+        Report report;
+        Simulated simulated;
+        bool execute;
+        std::uint64_t total = 0;
+
+        bool regular(const Directory& parent, const std::string& relative, const struct stat& st,
+                     bool protect) {
+            if (st.st_dev != parent.st.st_dev) return false;  // mounted file
+            if (report) return !protect && !execute && simulated && simulated(relative);
+            if (st.st_size < 0 || static_cast<std::uint64_t>(st.st_size) >
+                                      std::numeric_limits<std::uint64_t>::max() - total)
+                throw std::overflow_error("invalid directory size");
+            total += st.st_size;
+            if (!protect && candidate) {
+                candidate({relative, static_cast<std::uint64_t>(st.st_size), bytes(st.st_blocks, 512),
+                           st.st_mtim.tv_sec, st.st_mtim.tv_nsec, st.st_dev, st.st_ino,
+                           st.st_ctim, st.st_nlink, parent.st.st_ino, parent.mount});
+            }
+            return false;
+        }
+
+        // Returns true only when every entry was removed or simulated away.
+        bool visit(const Directory& dir, const std::string& prefix, bool protect, unsigned depth) {
+            if (depth > 256) throw std::runtime_error("directory depth limit exceeded");
+            auto stream = entries(dir.fd.value);
+            bool empty = true;
+            while (const auto* name = next(stream.get())) {
+                struct stat st {};
+                if (::fstatat(dir.fd.value, name, &st, AT_SYMLINK_NOFOLLOW) < 0) {
+                    if (errno == ENOENT) continue;
+                    fail("scan " + prefix + name);
+                }
+                const auto relative = prefix + name;
+                const bool guarded = protect || protected_entry(state.config.protected_paths,
+                                                                relative, S_ISDIR(st.st_mode));
+                if (S_ISREG(st.st_mode)) {
+                    empty &= regular(dir, relative, st, guarded);
+                } else if (S_ISDIR(st.st_mode) && state.config.recursive && !(report && guarded)) {
+                    Directory child(open_dir(dir.fd.value, name));
+                    if (!same_object(st, child.st)) throw std::runtime_error("directory replaced");
+                    if (!dir.allows(child, state.cross) ||
+                        !visit(child, relative + "/", guarded, depth + 1) || !report ||
+                        child.mount != dir.mount) {
+                        empty = false;
+                        continue;
+                    }
+                    auto error = state.remove_empty(relative, child, dir, execute);
+                    report(relative, error);
+                    empty &= error.empty();
+                } else {
+                    empty = false;  // links, special files and excluded trees are retained
+                }
+            }
+            return empty;
+        }
+    };
+};
+
+Root::Root(const DirectoryConfig& directory, bool cross_filesystem)
+    : state_(std::make_unique<State>(directory, cross_filesystem)) {}
+Root::Root(Root&&) noexcept = default;
+Root& Root::operator=(Root&&) noexcept = default;
+Root::~Root() = default;
+
+dev_t Root::device() const { return state_->root.st.st_dev; }
+
+Space Root::space() const { return read_space(state_->root.fd.value); }
+
+Space Root::space(const File& file) const { return read_space(state_->file_parent(file).fd.value); }
+
+std::uint64_t Root::scan(const Candidate& candidate) const {
+    State::Walk walk{*state_, candidate, {}, {}, false};
+    walk.visit(state_->checked_root(), "", false, 0);
+    return walk.total;
+}
+
+std::string Root::remove(const File& file, bool execute) const {
+    try {
+        if (in_use(file)) return "file in use";
+        auto parent = state_->file_parent(file);
+        auto name = file.relative.substr(file.relative.rfind('/') + 1);
+        Fd pinned(::openat(parent.fd.value, name.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
+        if (pinned.value < 0) fail("open candidate");
+        const auto st = info(pinned.value);
+        if (!S_ISREG(st.st_mode) || st.st_ino != file.inode || st.st_dev != file.device ||
+            mount_id(pinned.value) != parent.mount)
+            return "file changed since scan";
+        // Linux unlinkat is name-based: keep verification adjacent to the operation.
+        verify_file(file, parent, name);
+        if (execute && ::unlinkat(parent.fd.value, name.c_str(), 0) < 0) fail("unlinkat");
+        return {};
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+}
+
+void Root::prune(bool execute, const Report& report, const Simulated& simulated_removed) const {
+    if (!state_->config.recursive || !report) return;
+    State::Walk walk{*state_, {}, report, simulated_removed, execute};
+    walk.visit(state_->checked_root(), "", false, 0);
+}
+
+ProcessLock::ProcessLock(const char* path) {
+    constexpr int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+    Fd lock(::open(path, flags));
+    if (lock.value < 0 && errno == ENOENT)
+        lock = Fd(::open(path, flags | O_CREAT | O_EXCL, 0644));
+    if (lock.value < 0) fail("open disk-cleaner lock");
+    const auto st = info(lock.value);
+    if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || (st.st_uid != 0 && st.st_uid != ::geteuid()))
+        throw std::runtime_error("unsafe disk-cleaner lock");
+    if (::flock(lock.value, LOCK_EX | LOCK_NB) < 0) fail("lock disk-cleaner");
+    fd_ = lock.release();
+}
+
+ProcessLock::~ProcessLock() { ::close(fd_); }
+
+}  // namespace disk_cleaner

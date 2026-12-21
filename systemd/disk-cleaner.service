@@ -1,0 +1,16 @@
+[Unit]
+Description=Disk Cleaner periodic cleanup (simulation by default)
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/disk-cleaner --daemon --config /etc/disk-cleaner/config.yaml
+Restart=on-failure
+RestartSec=30s
+LogsDirectory=disk-cleaner
+LogsDirectoryMode=0750
+UMask=0027
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
