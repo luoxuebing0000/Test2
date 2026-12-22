@@ -10,7 +10,7 @@
 #include <optional>
 #include <stdexcept>
 #include <tuple>
-#include <unordered_set>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -19,6 +19,11 @@ namespace {
 
 using std::to_string;
 using Fields = std::map<std::string, std::string>;
+
+auto identity(const File& file) {
+    return std::make_tuple(file.device, file.mount_id, file.parent_inode, file.inode,
+                           file.ctime.tv_sec, file.ctime.tv_nsec);
+}
 
 struct Directory {
     Directory(const DirectoryConfig& cfg, bool cross) : config(cfg), root(cfg, cross) {}
@@ -29,9 +34,18 @@ struct Directory {
     std::uint64_t initial = 0;
     std::uint64_t bytes = 0;
     bool usable = false;
-    std::unordered_set<std::string> planned;  // Dry-run only, bounded by the cycle file limit.
+    // Dry-run only, bounded by the cycle file limit. Replacements are not planned targets.
+    std::unordered_map<std::string, decltype(identity(File{}))> planned;
 
     bool over_limit() const { return bytes > limit.max_bytes; }
+
+    Root::PlannedFile planned_target() const {
+        if (planned.empty()) return {};
+        return [this](const File& file) {
+            auto it = planned.find(file.relative);
+            return it != planned.end() && it->second == identity(file);
+        };
+    }
 };
 
 struct Disk {
@@ -41,13 +55,14 @@ struct Disk {
     bool usable = false;
 };
 
-enum class Rule { Capacity, Retention, Emergency };
+enum class Rule { Capacity, Retention, Emergency, BrokenSymlink };
 
 const char* name(Rule rule) {
     switch (rule) {
         case Rule::Capacity: return "capacity";
         case Rule::Retention: return "retention";
         case Rule::Emergency: return "emergency";
+        case Rule::BrokenSymlink: return "broken_symlink";
     }
     throw std::logic_error("invalid rule");
 }
@@ -92,6 +107,7 @@ public:
             if (disk.usable && disk.current.percent() <= config_.disk.start_cleanup_percent)
                 emergency(device, disk);
         }
+        for (auto& dir : directories_) clean(dir, Rule::BrokenSymlink);
         if (config_.cleaner.remove_empty_directories)
             for (auto& dir : directories_) prune(dir);
 
@@ -168,7 +184,7 @@ private:
     }
 
     bool eligible(const File& file, Rule rule, const Disk& disk) const {
-        if (rule == Rule::Capacity) return true;
+        if (rule == Rule::Capacity || rule == Rule::BrokenSymlink) return true;
         if (rule == Rule::Emergency && config_.emergency.allow_delete_unexpired &&
             disk.current.percent() <= config_.emergency.critical_free_percent)
             return true;
@@ -192,7 +208,7 @@ private:
             std::vector<File> page;
             try {
                 std::uint64_t projected = 0;
-                const auto total = dir.root.scan([&](const File& file) {
+                const auto collect = [&](const File& file) {
                     if (dir.planned.count(file.relative)) {
                         projected += file.size;
                         return;
@@ -201,9 +217,14 @@ private:
                     if (cursor && !older(*cursor, file)) return;
                     if (!eligible(file, rule, disk)) return;
                     consider(page, file);
-                });
-                dir.bytes = total - projected;
-                if (rule == Rule::Capacity && !cursor && !dir.over_limit()) return;
+                };
+                if (rule == Rule::BrokenSymlink) {
+                    dir.root.scan_broken_links(collect, dir.planned_target());
+                } else {
+                    const auto total = dir.root.scan(collect);
+                    dir.bytes = total - projected;
+                    if (rule == Rule::Capacity && !cursor && !dir.over_limit()) return;
+                }
             } catch (const std::exception& ex) {
                 dir.usable = false;
                 error(dir.config.path, ex.what());
@@ -224,6 +245,7 @@ private:
     void act(Directory& dir, const File& file, Rule rule) {
         const auto& limits = config_.cleaner;
         const auto max_bytes = limits.max_delete_bytes_per_cycle;
+        const bool link = rule == Rule::BrokenSymlink;
         Fields fields{{"rule", name(rule)}, {"directory", dir.config.path},
                       {"priority", to_string(dir.config.priority)}, {"device", to_string(file.device)},
                       {"path", dir.config.path + "/" + file.relative}, {"bytes", to_string(file.size)}};
@@ -233,7 +255,7 @@ private:
             return;
         }
         if (file.size > std::numeric_limits<std::uint64_t>::max() - result_.bytes ||
-            file.size > dir.bytes) {
+            (!link && file.size > dir.bytes)) {
             dir.usable = false;
             error(dir.config.path, "inconsistent directory or cycle byte count");
             return;
@@ -248,16 +270,20 @@ private:
             }
             audit_("delete_attempt", fields);
         }
-        const auto reason = dir.root.remove(file, mode_ == Mode::Execute);
+        const auto reason = link
+            ? dir.root.remove_broken_link(file, mode_ == Mode::Execute, dir.planned_target())
+            : dir.root.remove(file, mode_ == Mode::Execute);
         if (!reason.empty()) {
             fields["reason"] = reason;
-            if (reason != "file in use" && reason != "file changed since scan") result_.errors = true;
+            if (reason != "file in use" && reason != "file changed since scan" &&
+                reason != "link target no longer missing")
+                result_.errors = true;
             audit_("skipped", fields);
             return;
         }
         ++result_.files;
         result_.bytes += file.size;
-        dir.bytes -= file.size;
+        if (!link) dir.bytes -= file.size;
         if (result_.files >= limits.max_files_per_cycle) budget_stop_ = "max_files_per_cycle";
         if (max_bytes && result_.bytes == max_bytes) budget_stop_ = "max_delete_bytes_per_cycle";
         audit_(mode_ == Mode::Execute ? "deleted" : "would_delete", fields);
@@ -267,7 +293,8 @@ private:
     void update_space(Directory& dir, const File& file) {
         const auto disk = disks_.find(file.device);
         if (mode_ == Mode::DryRun) {
-            dir.planned.insert(file.relative);
+            dir.planned.emplace(file.relative, identity(file));
+            if (!file.link_target.empty()) return;
             // Logical file size drives quotas; only allocated blocks on a last link
             // could be returned to the filesystem. The projection is approximate.
             if (disk == disks_.end() || file.nlink != 1) return;
@@ -331,8 +358,8 @@ private:
             reporting = false;
         };
         try {
-            dir.root.prune(mode_ == Mode::Execute, report,
-                           [&](const std::string& path) { return dir.planned.count(path) != 0; });
+            if (mode_ == Mode::DryRun) dir.root.preview_prune(report, dir.planned_target());
+            else dir.root.prune(true, report);
         } catch (const std::exception& ex) {
             if (reporting) throw;  // Never continue deleting after an audit failure.
             error(dir.config.path, ex.what());

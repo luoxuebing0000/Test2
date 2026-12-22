@@ -155,6 +155,196 @@ TEST_F(EngineTest, RecursesIntoBothSiblingLogRootsWithIndependentRules) {
     EXPECT_TRUE(fs::exists(logs / "current"));
 }
 
+TEST_F(EngineTest, BrokenSymlinksLeaveAnEmptyDateDirectoryForPruning) {
+    const auto log = directory();
+    const auto day = log / "localization/2026-12-10";
+    fs::create_directories(day);
+    fs::create_symlink("localization__gs1-001_20261209t154144__002.log", day / "localization.log");
+    fs::create_symlink("mapserver__gs1-001_20261209t154145__002.log", day / "mapserver.log");
+    fs::create_symlink("viewer__gs1-001_20261209t154146__002.log", day / "viewer.log");
+    const std::vector<std::string> links{
+        day / "localization.log", day / "mapserver.log", day / "viewer.log"};
+    const std::vector<std::string> pruned{day, day.parent_path()};
+    std::uint64_t link_bytes = 0;
+    for (const auto& path : links) link_bytes += fs::read_symlink(path).native().size();
+
+    config.global.dry_run = true;
+    EXPECT_THROW(cycle(), std::invalid_argument);
+    EXPECT_EQ(0u, cycle(Mode::Status).files);
+    EXPECT_EQ((std::vector<std::string>{"0"}), values("directory", "bytes"));
+    const auto preview = cycle(Mode::DryRun);
+    EXPECT_EQ(3u, preview.files);
+    EXPECT_EQ(link_bytes, preview.bytes);
+    EXPECT_EQ((std::vector<std::string>{"0"}), values("disk_result", "available_gain_bytes"));
+    auto projected = values("would_delete", "path");
+    std::sort(projected.begin(), projected.end());
+    EXPECT_EQ(links, projected);
+    EXPECT_EQ(pruned, values("would_remove_directory", "path"));
+    for (const auto& path : links) EXPECT_TRUE(fs::is_symlink(path));
+
+    config.global.dry_run = false;
+    const auto result = cycle();
+    EXPECT_FALSE(result.errors);
+    EXPECT_EQ(3u, result.files);
+    EXPECT_EQ(link_bytes, result.bytes);
+    auto removed = values("deleted", "path");
+    std::sort(removed.begin(), removed.end());
+    EXPECT_EQ(links, removed);
+    EXPECT_EQ(std::vector<std::string>(3, "broken_symlink"), values("deleted", "rule"));
+    EXPECT_EQ((std::vector<std::string>{"0"}), values("directory_result", "bytes"));
+    EXPECT_EQ(pruned, values("removed_directory", "path"));
+    EXPECT_TRUE(fs::is_empty(log));
+}
+
+TEST_F(EngineTest, ProjectsAndRemovesSymlinkWhenItsTargetExpiresInTheSameCycle) {
+    const auto dir = directory();
+    const auto expired = dir / "archive/old.log";
+    const auto link = dir / "archive/latest.log";
+    file(expired, 3, 8 * 86400);
+    file(dir / "fresh", 17);
+    fs::create_symlink("./old.log", link);
+    fs::create_symlink("fresh", dir / "current");
+
+    const std::vector<std::string> paths{expired, link};
+    const auto bytes = 3 + fs::read_symlink(link).native().size();
+    EXPECT_EQ(bytes, cycle(Mode::DryRun).bytes);
+    EXPECT_EQ(paths, values("would_delete", "path"));
+    EXPECT_EQ((std::vector<std::string>{dir / "archive"}), values("would_remove_directory", "path"));
+    EXPECT_TRUE(fs::exists(link));
+    EXPECT_EQ(bytes, cycle().bytes);
+    EXPECT_EQ(paths, values("deleted", "path"));
+    EXPECT_EQ((std::vector<std::string>{"retention", "broken_symlink"}), values("deleted", "rule"));
+    EXPECT_EQ((std::vector<std::string>{"17"}), values("directory_result", "bytes"));
+    EXPECT_EQ((std::vector<std::string>{"false"}), values("directory_result", "capacity_triggered"));
+    EXPECT_FALSE(fs::exists(dir / "archive"));
+    EXPECT_TRUE(fs::is_symlink(dir / "current"));
+    EXPECT_EQ(17u, fs::file_size(dir / "fresh"));
+}
+
+TEST_F(EngineTest, KeepsProtectedAndUnverifiableSymlinksWithoutFollowingThem) {
+    const auto parent = directory();
+    const auto dir = parent / "managed";
+    config.directories.back().path = dir;
+    config.directories.back().protected_paths = {{"keep", "sub/exact"}, {"*.lock"}, {"active"}};
+    fs::create_directories(dir / "sub/active");
+    for (const auto* path : {"sub/keep", "sub/exact", "sub/a.lock", "sub/active/link", "active"})
+        fs::create_symlink("absent", dir / path);
+    fs::create_symlink("../missing", dir / "escape");
+    fs::create_symlink(parent / "managed-sibling/missing", dir / "absolute");
+    fs::create_symlink("loop", dir / "loop");
+    fs::create_symlink("sub/keep", dir / "chain");
+    file(parent / "external/live", 1);
+    fs::create_directory_symlink(parent / "external", dir / "outside");
+    fs::create_symlink("outside/missing", dir / "through-link");
+    file(parent / "live", 1);
+    fs::create_symlink("outside/../live", dir / "mixed");
+    fs::create_symlink("absent", parent / "external/link");
+    fs::create_symlink("../sub/missing", dir / "sub/relative");
+    fs::create_symlink(dir / "sub/missing", dir / "internal");
+
+    EXPECT_EQ(2u, cycle().files);
+    EXPECT_FALSE(fs::is_symlink(dir / "sub/relative"));
+    EXPECT_FALSE(fs::is_symlink(dir / "internal"));
+    for (const auto* path : {"sub/keep", "sub/exact", "sub/a.lock", "sub/active/link", "active", "escape",
+                             "absolute", "loop", "chain", "outside", "through-link", "mixed"})
+        EXPECT_TRUE(fs::is_symlink(dir / path)) << path;
+    EXPECT_TRUE(fs::is_symlink(parent / "external/link"));
+    EXPECT_TRUE(fs::exists(dir / "mixed"));
+}
+
+TEST_F(EngineTest, BrokenSymlinksShareFileBudgetAndRespectRootScopeWithoutPruning) {
+    const auto dir = directory();
+    config.directories.back().recursive = false;
+    const auto disabled = directory();
+    config.directories.back().enabled = false;
+    config.cleaner.remove_empty_directories = false;
+    config.cleaner.max_files_per_cycle = 1;
+    file(dir / "expired", 1, 8 * 86400);
+    fs::create_directory(dir / "sub");
+    for (const auto& root : {dir, dir / "sub", disabled}) fs::create_symlink("gone", root / "link");
+
+    EXPECT_EQ(1u, cycle().files);
+    EXPECT_FALSE(fs::exists(dir / "expired"));
+    EXPECT_TRUE(fs::is_symlink(dir / "link"));
+    EXPECT_EQ(1u, cycle().files);
+    EXPECT_FALSE(fs::is_symlink(dir / "link"));
+    EXPECT_TRUE(fs::is_symlink(dir / "sub/link"));
+    config.directories.front().recursive = true;
+    EXPECT_EQ(1u, cycle().files);
+    EXPECT_TRUE(fs::is_empty(dir / "sub"));
+    EXPECT_TRUE(fs::is_symlink(disabled / "link"));
+}
+
+TEST_F(EngineTest, SymlinkByteBudgetUsesLinkTextAndNotTargetSize) {
+    const auto dir = directory();
+    fs::create_symlink("missing", dir / "large");
+    fs::create_symlink("gone", dir / "small");
+    config.cleaner.max_delete_bytes_per_cycle = 4;
+    EXPECT_EQ(4u, cycle(Mode::DryRun).bytes);
+    EXPECT_EQ((std::vector<std::string>{dir / "small"}), values("would_delete", "path"));
+    EXPECT_EQ(4u, cycle().bytes);
+    EXPECT_EQ((std::vector<std::string>{"4"}), values("deleted", "bytes"));
+    EXPECT_TRUE(fs::is_symlink(dir / "large"));
+    EXPECT_FALSE(fs::is_symlink(dir / "small"));
+}
+
+TEST_F(EngineTest, PermissionDeniedDoesNotMakeASymlinkBroken) {
+    if (::geteuid() == 0) GTEST_SKIP() << "root can bypass directory permissions";
+    const auto dir = directory();
+    config.cleaner.remove_empty_directories = false;
+    const auto restricted = dir / "restricted";
+    fs::create_directory(restricted);
+    fs::create_symlink("restricted/missing", dir / "link");
+    bool attempted = false;
+    const Audit revoke = [&](const std::string& event, const auto&) {
+        if (event != "delete_attempt") return;
+        attempted = true;
+        fs::permissions(restricted, fs::perms::none);
+    };
+    const auto result = run_cycle(config, Mode::Execute, revoke, monitor);
+    fs::permissions(restricted, fs::perms::owner_all);
+    EXPECT_TRUE(attempted);
+    EXPECT_EQ(0u, result.files);
+    EXPECT_TRUE(fs::is_symlink(dir / "link"));
+}
+
+TEST_F(EngineTest, RechecksSymlinkIdentityAndTargetAfterAuditBeforeUnlink) {
+    const auto dir = directory();
+    fs::create_symlink("missing", dir / "replaced");
+    fs::create_symlink("restored", dir / "revived");
+    const Audit change = [&](const std::string& event, const auto& fields) {
+        if (event != "delete_attempt") return;
+        if (fields.at("path") == dir / "replaced") {
+            fs::create_symlink("another", dir / "replacement");
+            fs::rename(dir / "replacement", dir / "replaced");
+        } else if (fields.at("path") == dir / "revived") {
+            file(dir / "restored", 1);
+        }
+    };
+    EXPECT_EQ(0u, run_cycle(config, Mode::Execute, change, monitor).files);
+    EXPECT_EQ("another", fs::read_symlink(dir / "replaced"));
+    EXPECT_TRUE(fs::is_symlink(dir / "revived"));
+    EXPECT_TRUE(fs::exists(dir / "revived"));
+}
+
+TEST_F(EngineTest, DryRunDoesNotProjectPruningAfterSymlinkReplacement) {
+    const auto dir = directory();
+    const auto link = dir / "sub/link";
+    fs::create_directory(dir / "sub");
+    file(dir / "live", 1);
+    fs::create_symlink("../gone", link);
+    const Audit replace = [&](const std::string& event, const auto& fields) {
+        events.emplace_back(event, fields);
+        if (event == "would_delete") {
+            fs::create_symlink("../live", dir / "replacement");
+            fs::rename(dir / "replacement", link);
+        }
+    };
+    EXPECT_EQ(1u, run_cycle(config, Mode::DryRun, replace, monitor).files);
+    EXPECT_TRUE(fs::exists(link));
+    EXPECT_TRUE(values("would_remove_directory", "path").empty());
+}
+
 TEST_F(EngineTest, OneReadingPerFilesystemAndIndependentDynamicLimits) {
     const auto a = directory();
     const auto b = directory();

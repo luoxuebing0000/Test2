@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <fnmatch.h>
+#include <limits.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 #include <system_error>
@@ -159,11 +161,28 @@ bool in_use(const File& file) {
     return false;
 }
 
-void verify_file(const File& file, const Directory& parent, const std::string& name) {
+File entry(const Directory& parent, const std::string& relative, const struct stat& st) {
+    if (st.st_size < 0) throw std::overflow_error("negative file size");
+    return {relative, static_cast<std::uint64_t>(st.st_size), bytes(st.st_blocks, 512),
+            st.st_mtim.tv_sec, st.st_mtim.tv_nsec, st.st_dev, st.st_ino, st.st_ctim,
+            st.st_nlink, parent.st.st_ino, parent.mount};
+}
+
+std::string link_text(int fd, const char* name, std::uint64_t size) {
+    char buffer[PATH_MAX];
+    const auto length = ::readlinkat(fd, name, buffer, sizeof(buffer));
+    if (length <= 0 || static_cast<std::size_t>(length) >= sizeof(buffer) ||
+        static_cast<std::uint64_t>(length) != size)
+        return {};  // Unreadable, truncated, or replaced.
+    return {buffer, static_cast<std::size_t>(length)};
+}
+
+void verify_file(const File& file, const Directory& parent, const std::string& name,
+                 mode_t type = S_IFREG) {
     struct stat st {};
     if (::fstatat(parent.fd.value, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) < 0)
         fail("verify file");
-    if (!S_ISREG(st.st_mode) || st.st_dev != file.device || st.st_ino != file.inode ||
+    if ((st.st_mode & S_IFMT) != type || st.st_dev != file.device || st.st_ino != file.inode ||
         st.st_size < 0 || static_cast<std::uint64_t>(st.st_size) != file.size ||
         st.st_mtim.tv_sec != file.mtime || st.st_mtim.tv_nsec != file.mtime_ns ||
         st.st_ctim.tv_sec != file.ctime.tv_sec || st.st_ctim.tv_nsec != file.ctime.tv_nsec)
@@ -230,11 +249,58 @@ struct Root::State {
     }
 
     Directory file_parent(const File& file) const {
+        if (!file.link_target.empty() && protected_entry(config.protected_paths, file.relative, true))
+            throw std::runtime_error("protected path");
         Directory parent = parent_of(file.relative, false);
         if (parent.st.st_dev != file.device || parent.st.st_ino != file.parent_inode ||
             parent.mount != file.mount_id)
             throw std::runtime_error("file parent changed since scan");
         return parent;
+    }
+
+    bool missing_target(const File& link, const PlannedFile& planned) const {
+        namespace fs = std::filesystem;
+        fs::path target(link.link_target);
+        fs::path relative;
+        if (target.is_absolute()) {
+            const auto prefix = config.path + "/";
+            if (link.link_target.compare(0, prefix.size(), prefix) != 0) return false;
+            target = link.link_target.substr(prefix.size());
+            if (target.is_absolute()) return false;
+        } else {
+            relative = fs::path(link.relative).parent_path();
+        }
+
+        // Only unwind known ancestors of the link. Collapsing e.g. jump/../file
+        // lexically could hide a symlink and misclassify a live target as missing.
+        bool descending = false;
+        for (const auto& part : target) {
+            if (part.empty() || part == ".") continue;
+            if (part == "..") {
+                if (descending || relative.empty()) return false;
+                relative = relative.parent_path();
+            } else {
+                relative /= part;
+                descending = true;
+            }
+        }
+        if (!descending) return false;
+
+        // Never ask the kernel to follow a link. Only ENOENT from a specific
+        // in-scope component is evidence of absence, not EACCES, ENOTDIR, etc.
+        auto parent = checked_root();
+        for (auto part = relative.begin(); part != relative.end(); ++part) {
+            struct stat st {};
+            if (::fstatat(parent.fd.value, part->c_str(), &st, AT_SYMLINK_NOFOLLOW) < 0)
+                return errno == ENOENT;
+            if (std::next(part) == relative.end())
+                return planned && S_ISREG(st.st_mode) && planned(entry(parent, relative.native(), st));
+            if (!S_ISDIR(st.st_mode) || !config.recursive) return false;
+            Directory child(open_dir(parent.fd.value, part->native()));
+            if (!same_object(child.st, st) || !parent.allows(child, cross)) return false;
+            parent = std::move(child);
+        }
+        return false;
     }
 
     std::string remove_empty(const std::string& relative, const Directory& original,
@@ -262,22 +328,30 @@ struct Root::State {
         const State& state;
         Candidate candidate;
         Report report;
-        Simulated simulated;
+        PlannedFile planned;
         bool execute;
+        bool links = false;
         std::uint64_t total = 0;
 
-        bool regular(const Directory& parent, const std::string& relative, const struct stat& st,
-                     bool protect) {
+        bool file(const Directory& parent, const std::string& relative, const struct stat& st,
+                  bool protect) {
             if (st.st_dev != parent.st.st_dev) return false;  // mounted file
-            if (report) return !protect && !execute && simulated && simulated(relative);
-            if (st.st_size < 0 || static_cast<std::uint64_t>(st.st_size) >
-                                      std::numeric_limits<std::uint64_t>::max() - total)
-                throw std::overflow_error("invalid directory size");
-            total += st.st_size;
+            if (report) return !protect && !execute && planned && planned(entry(parent, relative, st));
+            if (links != S_ISLNK(st.st_mode)) return false;
+            if (!links) {
+                if (st.st_size < 0 || static_cast<std::uint64_t>(st.st_size) >
+                                          std::numeric_limits<std::uint64_t>::max() - total)
+                    throw std::overflow_error("invalid directory size");
+                total += st.st_size;
+            }
             if (!protect && candidate) {
-                candidate({relative, static_cast<std::uint64_t>(st.st_size), bytes(st.st_blocks, 512),
-                           st.st_mtim.tv_sec, st.st_mtim.tv_nsec, st.st_dev, st.st_ino,
-                           st.st_ctim, st.st_nlink, parent.st.st_ino, parent.mount});
+                auto item = entry(parent, relative, st);
+                if (links) {
+                    const auto name = relative.substr(relative.rfind('/') + 1);
+                    item.link_target = link_text(parent.fd.value, name.c_str(), item.size);
+                    if (item.link_target.empty() || !state.missing_target(item, planned)) return false;
+                }
+                candidate(item);
             }
             return false;
         }
@@ -296,7 +370,7 @@ struct Root::State {
             bool empty = true;
         };
 
-        // Stream regular files; only unvisited subdirectories need a queue.
+        // Stream files; only unvisited subdirectories need a queue.
         Frame read(Directory directory, const std::string& prefix, bool protect) {
             Frame frame{std::move(directory), prefix.size(), {}};
             auto stream = entries(frame.dir.fd.value);
@@ -307,14 +381,15 @@ struct Root::State {
                     fail("scan " + prefix + name);
                 }
                 const auto relative = prefix + name;
-                const bool guarded = protect || protected_entry(state.config.protected_paths,
-                                                                relative, S_ISDIR(st.st_mode));
-                if (S_ISREG(st.st_mode)) {
-                    frame.empty &= regular(frame.dir, relative, st, guarded);
-                } else if (S_ISDIR(st.st_mode) && state.config.recursive && !(report && guarded)) {
+                const auto& rules = state.config.protected_paths;
+                const bool guarded = protect || protected_entry(rules, relative, S_ISDIR(st.st_mode)) ||
+                                     (S_ISLNK(st.st_mode) && protected_entry(rules, relative, true));
+                if (S_ISREG(st.st_mode) || S_ISLNK(st.st_mode)) {
+                    frame.empty &= file(frame.dir, relative, st, guarded);
+                } else if (S_ISDIR(st.st_mode) && state.config.recursive && !((report || links) && guarded)) {
                     frame.pending.push_back({name, st.st_dev, st.st_ino, guarded});
                 } else {
-                    frame.empty = false;  // links, special files and excluded trees are retained
+                    frame.empty = false;  // special files and excluded trees are retained
                 }
             }
             return frame;
@@ -421,9 +496,46 @@ std::string Root::remove(const File& file, bool execute) const {
     }
 }
 
+void Root::scan_broken_links(const Candidate& candidate, const PlannedFile& planned) const {
+    State::Walk walk{*state_, candidate, {}, planned, false, true};
+    walk.visit();
+}
+
+std::string Root::remove_broken_link(const File& link, bool execute, const PlannedFile& planned) const {
+    try {
+        auto parent = state_->file_parent(link);
+        const auto name = link.relative.substr(link.relative.rfind('/') + 1);
+        Fd pinned(::openat(parent.fd.value, name.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
+        if (pinned.value < 0) fail("open link candidate");
+        const auto st = info(pinned.value);
+        if (!S_ISLNK(st.st_mode) || st.st_dev != link.device || st.st_ino != link.inode ||
+            mount_id(pinned.value) != parent.mount || link.link_target.empty() ||
+            link_text(pinned.value, "", link.size) != link.link_target)
+            return "file changed since scan";
+        // Never let a simulated removal authorize an actual unlink.
+        if (!state_->missing_target(link, execute ? PlannedFile{} : planned))
+            return "link target no longer missing";
+        parent = state_->file_parent(link);
+        verify_file(link, parent, name, S_IFLNK);
+        if (execute && ::unlinkat(parent.fd.value, name.c_str(), 0) < 0) fail("unlinkat symlink");
+        return {};
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+}
+
 void Root::prune(bool execute, const Report& report, const Simulated& simulated_removed) const {
     if (!state_->config.recursive || !report) return;
-    State::Walk walk{*state_, {}, report, simulated_removed, execute};
+    PlannedFile planned;
+    if (!execute && simulated_removed)
+        planned = [&](const File& file) { return simulated_removed(file.relative); };
+    State::Walk walk{*state_, {}, report, planned, execute};
+    walk.visit();
+}
+
+void Root::preview_prune(const Report& report, const PlannedFile& planned) const {
+    if (!state_->config.recursive || !report) return;
+    State::Walk walk{*state_, {}, report, planned, false};
     walk.visit();
 }
 

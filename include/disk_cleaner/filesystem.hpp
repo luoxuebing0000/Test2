@@ -26,6 +26,7 @@ struct File {
     nlink_t nlink;
     ino_t parent_inode;
     std::uint64_t mount_id;
+    std::string link_target{};  // Only populated for broken symlink candidates.
 };
 
 struct Space {
@@ -39,6 +40,7 @@ public:
     using Candidate = std::function<void(const File&)>;
     using Report = std::function<void(const std::string& relative, const std::string& error)>;
     using Simulated = std::function<bool(const std::string& relative)>;
+    using PlannedFile = std::function<bool(const File&)>;
 
     explicit Root(const DirectoryConfig& directory, bool cross_filesystem = false);
     Root(Root&&) noexcept;
@@ -55,7 +57,11 @@ public:
     // Empty return value means the action (or its dry-run validation) succeeded.
     // "file in use" and "file changed since scan" are ordinary skips.
     std::string remove(const File& file, bool execute) const;
+    // Keep link deletion separate: ordinary scans and removal accept regular files only.
+    void scan_broken_links(const Candidate& candidate, const PlannedFile& planned = {}) const;
+    std::string remove_broken_link(const File& link, bool execute, const PlannedFile& planned = {}) const;
     void prune(bool execute, const Report& report, const Simulated& simulated_removed = {}) const;
+    void preview_prune(const Report& report, const PlannedFile& planned) const;
 
 private:
     struct State;
