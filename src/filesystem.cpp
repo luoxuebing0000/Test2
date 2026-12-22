@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace disk_cleaner {
 namespace {
@@ -281,14 +282,27 @@ struct Root::State {
             return false;
         }
 
-        // Returns true only when every entry was removed or simulated away.
-        bool visit(const Directory& dir, const std::string& prefix, bool protect, unsigned depth) {
-            if (depth > 256) throw std::runtime_error("directory depth limit exceeded");
-            auto stream = entries(dir.fd.value);
+        struct Branch {
+            std::string name;
+            dev_t device;
+            ino_t inode;
+            bool guarded;
+        };
+
+        struct Frame {
+            Directory dir;
+            std::size_t prefix_size;
+            std::vector<Branch> pending;
             bool empty = true;
+        };
+
+        // Stream regular files; only unvisited subdirectories need a queue.
+        Frame read(Directory directory, const std::string& prefix, bool protect) {
+            Frame frame{std::move(directory), prefix.size(), {}};
+            auto stream = entries(frame.dir.fd.value);
             while (const auto* name = next(stream.get())) {
                 struct stat st {};
-                if (::fstatat(dir.fd.value, name, &st, AT_SYMLINK_NOFOLLOW) < 0) {
+                if (::fstatat(frame.dir.fd.value, name, &st, AT_SYMLINK_NOFOLLOW) < 0) {
                     if (errno == ENOENT) continue;
                     fail("scan " + prefix + name);
                 }
@@ -296,24 +310,75 @@ struct Root::State {
                 const bool guarded = protect || protected_entry(state.config.protected_paths,
                                                                 relative, S_ISDIR(st.st_mode));
                 if (S_ISREG(st.st_mode)) {
-                    empty &= regular(dir, relative, st, guarded);
+                    frame.empty &= regular(frame.dir, relative, st, guarded);
                 } else if (S_ISDIR(st.st_mode) && state.config.recursive && !(report && guarded)) {
-                    Directory child(open_dir(dir.fd.value, name));
-                    if (!same_object(st, child.st)) throw std::runtime_error("directory replaced");
-                    if (!dir.allows(child, state.cross) ||
-                        !visit(child, relative + "/", guarded, depth + 1) || !report ||
-                        child.mount != dir.mount) {
-                        empty = false;
-                        continue;
-                    }
-                    auto error = state.remove_empty(relative, child, dir, execute);
-                    report(relative, error);
-                    empty &= error.empty();
+                    frame.pending.push_back({name, st.st_dev, st.st_ino, guarded});
                 } else {
-                    empty = false;  // links, special files and excluded trees are retained
+                    frame.empty = false;  // links, special files and excluded trees are retained
                 }
             }
-            return empty;
+            return frame;
+        }
+
+        // Never ascend through "..": a directory may have moved since descent.
+        // Unlike parent_of (for deletion), inventory must include protected trees.
+        Directory reopen(const std::vector<Frame>& stack, const std::string& prefix) const {
+            auto dir = state.checked_root();
+            for (std::size_t i = 1; i < stack.size(); ++i) {
+                const auto start = stack[i - 1].prefix_size;
+                const auto name = prefix.substr(start, stack[i].prefix_size - start - 1);
+                const auto& expected = stack[i].dir;
+                dir = Directory(open_dir(dir.fd.value, name));
+                if (!same_object(dir.st, expected.st) || dir.mount != expected.mount)
+                    throw std::runtime_error("directory changed while walking");
+            }
+            return dir;
+        }
+
+        void visit() {
+            std::string prefix;
+            std::vector<Frame> stack;
+            stack.push_back(read(state.checked_root(), prefix, false));
+            while (!stack.empty()) {
+                auto& frame = stack.back();
+                if (!frame.pending.empty()) {
+                    if (frame.dir.fd.value < 0) frame.dir = reopen(stack, prefix);
+                    auto branch = std::move(frame.pending.back());
+                    frame.pending.pop_back();
+                    Directory child(open_dir(frame.dir.fd.value, branch.name));
+                    if (branch.device != child.st.st_dev || branch.inode != child.st.st_ino)
+                        throw std::runtime_error("directory replaced");
+                    if (!frame.dir.allows(child, state.cross)) {
+                        frame.empty = false;
+                        continue;
+                    }
+                    if (child.mount != frame.dir.mount) {
+                        // A bind mount across devices may lead back to an ancestor.
+                        for (const auto& ancestor : stack) {
+                            if (same_object(ancestor.dir.st, child.st))
+                                throw std::runtime_error("mount revisits ancestor: " + prefix + branch.name);
+                        }
+                    }
+                    // Keep the identity, but no open descriptor per ancestor.
+                    frame.dir.fd = Fd(-1);
+                    prefix += branch.name + "/";
+                    stack.push_back(read(std::move(child), prefix, branch.guarded));
+                    continue;
+                }
+
+                if (stack.size() == 1) return;  // Never prune the managed root.
+                auto& parent = stack[stack.size() - 2];
+                prefix.pop_back();  // strip the trailing slash for removal
+                if (report && frame.empty && frame.dir.mount == parent.dir.mount) {
+                    const auto error = state.remove_empty(prefix, frame.dir, parent.dir, execute);
+                    report(prefix, error);
+                    parent.empty &= error.empty();
+                } else {
+                    parent.empty = false;
+                }
+                prefix.resize(parent.prefix_size);
+                stack.pop_back();
+            }
         }
     };
 };
@@ -332,7 +397,7 @@ Space Root::space(const File& file) const { return read_space(state_->file_paren
 
 std::uint64_t Root::scan(const Candidate& candidate) const {
     State::Walk walk{*state_, candidate, {}, {}, false};
-    walk.visit(state_->checked_root(), "", false, 0);
+    walk.visit();
     return walk.total;
 }
 
@@ -359,7 +424,7 @@ std::string Root::remove(const File& file, bool execute) const {
 void Root::prune(bool execute, const Report& report, const Simulated& simulated_removed) const {
     if (!state_->config.recursive || !report) return;
     State::Walk walk{*state_, {}, report, simulated_removed, execute};
-    walk.visit(state_->checked_root(), "", false, 0);
+    walk.visit();
 }
 
 ProcessLock::ProcessLock(const char* path) {

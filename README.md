@@ -124,7 +124,16 @@ ExecStart=/usr/local/bin/disk-cleaner --daemon --execute --config /etc/disk-clea
 
 ## 删除与运行边界
 
-- 管理根为互不重叠的绝对路径，不允许 `/`、`.`、`..` 或符号链接。只处理普通文件，不跟随链接，不删除 FIFO、Socket、设备文件。扫描深度超过 256 层时报错。默认不跨挂载点；`cross_filesystem: true` 允许进入其他设备的子挂载点，仍跳过同设备绑定挂载。嵌套文件计入该根的容量与期限规则；紧急清理只针对本文件系统。不要用绑定挂载为同一树设置多个管理或审计别名。
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:a339fff441260d25ce0052fe5c49203e9b3e8c44fcd0b0b57d2fc16b6d8d8c11 -->
+
+- 管理根为互不重叠的绝对路径，不允许 `/`、`.`、`..` 或符号链接。只处理普通文件，不跟随链接，不删除 FIFO、Socket、设备文件。
+- `/home/nvidia/.infore/logs` 和 `/home/nvidia/.infore/log` 是两个独立目录，可以在 `directories` 中分别配置。将两项的 `enabled` 和 `recursive` 都设为 `true`，即可按各自的容量和保护规则扫描所有层级。例如 `log/localization/2026-11-19/viewer.log` 由 `log` 管理，不要再把 `log/localization` 单列为管理根。用 `--status` 检查两条 `directory` 记录；子目录计入所属根的总量，不单独显示。
+- 递归扫描和空目录清理不设固定层数上限，仍受文件系统、权限和可用资源限制。目录越深或同层待处理子目录越多，可能需要更多时间和内存。扫描出错或重新打开时无法核实目录身份，程序会记录错误并停止本轮对该根的扫描；已完成的删除不会回滚。
+- 默认不跨挂载点；`cross_filesystem: true` 允许进入其他设备的子挂载点，仍跳过同设备绑定挂载。跨挂载时若发现目标指向正在遍历的祖先目录，程序会中止该根的扫描并报错。嵌套文件计入该根的容量与期限规则；紧急清理只针对本文件系统。不要用绑定挂载为同一树设置多个管理或审计别名。
+
+<!-- /coderabbit-ai-generated:v1 -->
 - `protected.files` 和 `protected.directories` 可填各层同名项或相对于根的确切路径。`protected.patterns` 为 glob，匹配文件和目录；包含 `/` 时匹配相对路径，`*` 不跨 `/`。受保护目录及其内容在所有模式下保留。
 - 扫描使用目录描述符。删除前重新验证根和父目录、挂载点、文件类型、设备、inode、大小、mtime 与 ctime，异常时跳过。通过 `/proc/<pid>/fd` 尽力识别正在使用的文件；权限、PID 命名空间和并发打开可能导致遗漏。Linux 按名称执行 `unlinkat`，最终检查与删除之间仍有竞态。请将管理根、上级目录和挂载拓扑置于可信控制下，避免同时重命名、替换路径；为活跃日志设置明确保护规则。
 - 模拟和真实清理均通过 `flock` 锁定 `/run/lock/disk-cleaner.lock`。锁文件应由 root 或运行账号持有；建议手动运行与服务使用同一账号。切换账号时先停掉所有实例，再由管理员检查已有锁的类型、所有者和权限。不要删除在用锁。

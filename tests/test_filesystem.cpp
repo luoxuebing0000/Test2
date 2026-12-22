@@ -1,9 +1,13 @@
 #include "disk_cleaner/filesystem.hpp"
 
+#include <fcntl.h>
 #include <gtest/gtest.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <unistd.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -178,6 +182,86 @@ TEST_F(FilesystemTest, SimulatesAndPrunesBottomUpButRetainsRootAndExcludedDirect
     fs::remove_all(tree / "keep");
     root.prune(true, report);
     EXPECT_TRUE(fs::is_directory(tree));
+}
+
+TEST_F(FilesystemTest, TraversesDeepTreesWithFewDescriptorsAndPrunesOnlyEmptyBranches) {
+    config.protected_paths.directories = {"keep"};
+    std::string prefix;
+    for (int i = 0; i < 258; ++i) prefix += "archive-level/";
+    const auto branch = tree / prefix;
+    fs::create_directories(branch / "keep");
+    std::ofstream(branch / "keep/live") << "live";
+
+    // Create the rest one component at a time, past the Linux pathname limit.
+    struct DirectoryFd {
+        int fd;
+        ~DirectoryFd() { ::close(fd); }
+    } leaf{::open(branch.c_str(), O_RDONLY | O_DIRECTORY)};
+    ASSERT_GE(leaf.fd, 0);
+    std::vector<std::string> expected;
+    for (int i = 0; i < 40; ++i) {
+        ASSERT_EQ(0, ::mkdirat(leaf.fd, "archive-level", 0700));
+        const int child = ::openat(leaf.fd, "archive-level", O_RDONLY | O_DIRECTORY);
+        ASSERT_GE(child, 0);
+        ::close(leaf.fd);
+        leaf.fd = child;
+        expected.push_back(prefix + "archive-level");
+        prefix += "archive-level/";
+    }
+    std::reverse(expected.begin(), expected.end());
+    std::ofstream(base / "old") << "old";
+    ASSERT_EQ(0, ::renameat(AT_FDCWD, (base / "old").c_str(), leaf.fd, "old.log"));
+
+    Root root(config);
+    ASSERT_EQ(root.scan(), 7u);  // Protected bytes still count toward quota.
+    struct rlimit limit {};
+    ASSERT_EQ(0, ::getrlimit(RLIMIT_NOFILE, &limit));
+    struct RestoreLimit {
+        struct rlimit saved;
+        ~RestoreLimit() { EXPECT_EQ(0, ::setrlimit(RLIMIT_NOFILE, &saved)); }
+    } restore{limit};
+    limit.rlim_cur = std::min<rlim_t>(limit.rlim_cur, 64);
+    ASSERT_EQ(0, ::setrlimit(RLIMIT_NOFILE, &limit));
+
+    const auto file = only_file(root);
+    ASSERT_EQ(file.relative, prefix + "old.log");
+    std::vector<std::string> removed;
+    const auto report = [&](const auto& path, const auto& error) {
+        EXPECT_TRUE(error.empty()) << error;
+        removed.push_back(path);
+    };
+    ASSERT_TRUE(root.remove(file, false).empty());
+    root.prune(false, report, [&](const auto& path) { return path == file.relative; });
+    EXPECT_EQ(removed, expected);
+    EXPECT_EQ(0, ::faccessat(leaf.fd, "old.log", F_OK, 0));
+
+    removed.clear();
+    ASSERT_TRUE(root.remove(file, true).empty());
+    root.prune(true, report);
+    EXPECT_EQ(removed, expected);
+    EXPECT_FALSE(fs::exists(branch / "archive-level"));
+    EXPECT_TRUE(fs::exists(branch / "keep/live"));
+    EXPECT_TRUE(fs::is_directory(tree));
+}
+
+TEST_F(FilesystemTest, PruningRejectsAReplacedParentBetweenSiblings) {
+    const auto parent = tree / "parent";
+    fs::create_directories(parent / "a");
+    fs::create_directories(parent / "b");
+    Root root(config);
+    std::string pending;
+    const auto report = [&](const auto& path, const auto& error) {
+        ASSERT_TRUE(error.empty()) << error;
+        ASSERT_TRUE(pending.empty()) << "unexpected second deletion: " << path;
+        pending = path == "parent/a" ? "b" : "a";
+        fs::rename(parent, base / "original");
+        fs::create_directory(parent);
+        // Keep the pending child's inode but change its parent.
+        fs::rename(base / "original" / pending, parent / pending);
+    };
+    EXPECT_THROW(root.prune(true, report), std::runtime_error);
+    ASSERT_FALSE(pending.empty());
+    EXPECT_TRUE(fs::is_directory(parent / pending));
 }
 
 TEST_F(FilesystemTest, ProcessLockRejectsContentionAndSymlinks) {

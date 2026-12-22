@@ -131,6 +131,30 @@ TEST_F(EngineTest, DryRunProjectsAllPhasesWithoutCountingATargetTwiceOrPruning) 
     EXPECT_TRUE(fs::exists(quota / "old"));
 }
 
+TEST_F(EngineTest, RecursesIntoBothSiblingLogRootsWithIndependentRules) {
+    const auto parent = directory() / ".infore";
+    const auto log = parent / "log";
+    const auto logs = parent / "logs";
+    config.directories.front().path = log;
+    auto other = config.directories.front();
+    other.path = logs;
+    config.directories.push_back(other);
+
+    const auto expired = log / "localization/2026-11-19/viewer__gs1-001_20261118t193722__002.log";
+    const auto over_quota = logs / "archive/daily/ordinary.log";
+    file(expired, 3, 8 * 86400);
+    file(over_quota, 6, 60);
+    file(logs / "current", 15);
+
+    const auto result = cycle();
+    ASSERT_FALSE(result.errors);
+    EXPECT_EQ((std::vector<std::string>{over_quota, expired}), values("deleted", "path"));
+    EXPECT_EQ((std::vector<std::string>{"capacity", "retention"}), values("deleted", "rule"));
+    EXPECT_TRUE(fs::is_empty(log));
+    EXPECT_FALSE(fs::exists(logs / "archive"));
+    EXPECT_TRUE(fs::exists(logs / "current"));
+}
+
 TEST_F(EngineTest, OneReadingPerFilesystemAndIndependentDynamicLimits) {
     const auto a = directory();
     const auto b = directory();
