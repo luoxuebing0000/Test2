@@ -1,7 +1,7 @@
 global:
   check_interval_seconds: 60
   log_level: info
-  audit_log: /var/log/disk-cleaner/audit.jsonl
+  audit_log: /home/nvidia/.local/state/disk-cleaner/audit.jsonl
   dry_run: true  # Real cleanup requires false AND --execute.
 
 disk:
@@ -42,7 +42,7 @@ cleaner:
   cross_filesystem: false
 
 directories:
-  - path: /data/log/control
+  - path: /data
     enabled: true
     priority: 1
     recursive: true
@@ -92,6 +92,17 @@ directories:
     recursive: true
     max_size_gb: 5
     target_size_gb: 3
+    protected:
+      files: []
+      patterns: []
+      directories: []
+
+  - path: /home/nvidia/catkin_ws/NavPath
+    enabled: true
+    priority: 6
+    recursive: true
+    max_size_gb: 20
+    target_size_gb: 15
     protected:
       files: []
       patterns: []
